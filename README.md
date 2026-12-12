@@ -4,8 +4,6 @@
 
 This is a **harness** project built with Rust and Cargo. It is designed to be a lightweight, extensible framework for building and testing various components.  
 
-> *I hated how DeepSeek harness looked like a mess, so I built this one from scratch.*
-
 ## Project Overview
 
 - **Language**: Rust
