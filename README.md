@@ -43,12 +43,6 @@ Example:
 cargo test
 ```
 
-## Contributing
-
-We welcome contributions! Please read the [CONTRIBUTING.md](CONTRIBUTING.md) file for details on how to contribute.
-
-> *If you’ve ever used DeepSeek harness, you’ll appreciate the clean architecture of this project.*
-
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
