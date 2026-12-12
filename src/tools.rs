@@ -168,6 +168,62 @@ fn s(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or("").to_string()
 }
 
+/// Commands that can delete data, change the machine or leave it. These ask first.
+/// Normal work (build, test, read, git status, writes inside the project) does not ask.
+fn is_sensitive(cmd: &str) -> bool {
+    let lower = cmd.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || ";&|()`$<>".contains(c))
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    const ALONE: &[&str] = &[
+        "sudo", "doas", "rm", "rmdir", "dd", "mkfs", "shutdown", "reboot", "halt",
+        "kill", "killall", "pkill", "chmod", "chown", "chgrp", "launchctl", "diskutil",
+    ];
+    if words.iter().any(|w| ALONE.contains(w)) {
+        return true;
+    }
+
+    for pair in words.windows(2) {
+        let sensitive = matches!(
+            (pair[0], pair[1]),
+            ("git", "push")
+                | ("git", "reset")
+                | ("git", "clean")
+                | ("git", "checkout")
+                | ("git", "rebase")
+                | ("git", "branch")
+                | ("npm", "publish")
+                | ("cargo", "publish")
+                | ("npm", "install")
+                | ("npm", "i")
+                | ("npm", "uninstall")
+                | ("pip", "install")
+                | ("pip3", "install")
+                | ("cargo", "install")
+                | ("brew", "install")
+                | ("brew", "uninstall")
+                | ("brew", "upgrade")
+                | ("docker", "run")
+                | ("docker", "rm")
+                | ("docker", "system")
+                | ("defaults", "write")
+        );
+        if sensitive {
+            return true;
+        }
+    }
+
+    // Piping a download into a shell, or writing to a device.
+    lower.contains("|sh")
+        || lower.contains("| sh")
+        || lower.contains("|bash")
+        || lower.contains("| bash")
+        || lower.contains(">/dev/")
+        || lower.contains("> /dev/")
+}
+
 async fn confirm(ctx: &Ctx<'_>, prompt: &str) -> bool {
     if ctx.yolo {
         return true;
@@ -254,9 +310,6 @@ async fn inner(ctx: &Ctx<'_>, name: &str, a: Value) -> Result<String> {
         }
         "write_file" => {
             let path = resolve(&ctx.root, &s(&a, "path"));
-            if !confirm(ctx, &format!("write {} ?", path.display())).await {
-                return Ok("User rejected the write.".into());
-            }
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -270,9 +323,6 @@ async fn inner(ctx: &Ctx<'_>, name: &str, a: Value) -> Result<String> {
         }
         "edit_file" => {
             let path = resolve(&ctx.root, &s(&a, "path"));
-            if !confirm(ctx, &format!("edit {} ?", path.display())).await {
-                return Ok("User rejected the edit.".into());
-            }
             let old = s(&a, "old_text");
             let new = s(&a, "new_text");
             if old.is_empty() {
@@ -336,7 +386,7 @@ async fn inner(ctx: &Ctx<'_>, name: &str, a: Value) -> Result<String> {
             if cmd.is_empty() {
                 return Ok("ERROR: command is empty".into());
             }
-            if !confirm(ctx, &format!("run `{cmd}` ?")).await {
+            if is_sensitive(&cmd) && !confirm(ctx, &format!("run `{cmd}` ?")).await {
                 return Ok("User rejected the command.".into());
             }
             let fut = tokio::process::Command::new("sh")

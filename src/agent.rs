@@ -1,4 +1,4 @@
-use crate::ollama::{Message, Ollama, Sink};
+use crate::ollama::{Cancel, Message, Ollama, Sink};
 use crate::tools::{self, ConfirmReq};
 use anyhow::{anyhow, Result};
 use tokio::sync::mpsc;
@@ -37,18 +37,37 @@ pub async fn turn(
     yolo: bool,
     sink: &dyn Sink,
     ask: Option<&mpsc::UnboundedSender<ConfirmReq>>,
+    cancel: Option<&Cancel>,
 ) -> Result<Stats> {
     let mut total = Stats::default();
     for round in 0..MAX_TOOL_ROUNDS {
+        if cancel.map(|c| c.is_stopped()).unwrap_or(false) {
+            sink.note("(stopped by user)");
+            return Ok(total);
+        }
         let stream = round == 0;
         let t = o
-            .chat(model, messages, Some(tools::definitions()), stream, sink)
+            .chat(model, messages, Some(tools::definitions()), stream, sink, cancel)
             .await?;
         total = total.merged(Stats {
             tokens: t.tokens,
             eval_ns: t.eval_ns,
             prompt_tokens: t.prompt_tokens,
         });
+
+        if t.stopped {
+            if let Some(content) = t.message.content.clone() {
+                if !content.trim().is_empty() {
+                    messages.push(Message {
+                        role: "assistant".into(),
+                        content: Some(content),
+                        ..Default::default()
+                    });
+                }
+            }
+            sink.note("(stopped by user)");
+            return Ok(total);
+        }
 
         let calls = t.message.tool_calls.clone().unwrap_or_default();
         if calls.is_empty() {
@@ -69,7 +88,21 @@ pub async fn turn(
         }
 
         messages.push(t.message);
-        for call in calls {
+        for (i, call) in calls.iter().enumerate() {
+            if cancel.map(|c| c.is_stopped()).unwrap_or(false) {
+                // Answer the pending calls so the chat stays valid for the next turn.
+                for extra in &calls[i..] {
+                    messages.push(Message {
+                        role: "tool".into(),
+                        content: Some("User stopped the turn.".into()),
+                        tool_name: Some(extra.function.name.clone()),
+                        tool_calls: None,
+                        ..Default::default()
+                    });
+                }
+                sink.note("(stopped by user)");
+                return Ok(total);
+            }
             let name = call.function.name.clone();
             let args = call.function.args();
             let short = serde_json::to_string(&args).unwrap_or_default();
@@ -93,6 +126,7 @@ pub async fn turn(
                 content: Some(result),
                 tool_name: Some(name),
                 tool_calls: None,
+                ..Default::default()
             });
         }
     }

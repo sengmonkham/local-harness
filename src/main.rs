@@ -9,6 +9,7 @@ mod web;
 use anyhow::{anyhow, Result};
 use ollama::{Message, Ollama, PlainSink};
 use std::io::{BufRead, IsTerminal, Write};
+use std::time::Instant;
 
 fn system_prompt(root: &std::path::Path) -> String {
     let mut prompt = format!(
@@ -44,12 +45,12 @@ USAGE:
   lh -C <dir>           set the project root (default: current dir)
 
 OPTIONS:
-  -y, --yolo            do not ask before file writes and commands
+  -y, --yolo            do not ask before sensitive commands
       --plain           no TUI, plain text chat
   -h, --help            show this help
 
 TUI KEYS:
-  Enter send    PageUp/PageDown scroll    Ctrl+C quit
+  Enter send    Esc stop the model    PageUp/PageDown scroll    Ctrl+C quit
   /model <n|name>  /models  /skills  /skill <name>  /clear  /help  /exit
 
 ENV:
@@ -128,14 +129,23 @@ async fn one_shot(
     yolo: bool,
 ) -> Result<()> {
     let mut messages = vec![Message::system(system_prompt(root)), Message::user(prompt)];
-    let sink = PlainSink;
-    let stats = agent::turn(o, model, &mut messages, root, yolo, &sink, None).await?;
+    let sink = PlainSink::default();
+    let start = Instant::now();
+    let stats = agent::turn(o, model, &mut messages, root, yolo, &sink, None, None).await?;
     println!();
-    match stats.tokens_per_sec() {
-        Some(tps) => println!("\x1b[2m{} tokens at {:.1} tok/s\x1b[0m", stats.tokens, tps),
-        None => println!(),
-    }
+    print_stats(&stats, start.elapsed().as_secs_f64());
     Ok(())
+}
+
+fn print_stats(stats: &agent::Stats, secs: f64) {
+    let tps = match stats.tokens_per_sec() {
+        Some(t) => format!(" at {t:.1} tok/s"),
+        None => String::new(),
+    };
+    println!(
+        "\x1b[2m{:.1}s · {} gen + {} prompt tokens{}\x1b[0m",
+        secs, stats.tokens, stats.prompt_tokens, tps
+    );
 }
 
 fn read_line(prompt: &str) -> Option<String> {
@@ -157,7 +167,7 @@ async fn plain_chat(
 ) -> Result<()> {
     let mut model = model;
     let mut messages = vec![Message::system(system_prompt(root))];
-    let sink = PlainSink;
+    let sink = PlainSink::default();
     println!("localharness  model: {model}  dir: {}", root.display());
     println!("Type /help for commands, /exit to quit.\n");
     while let Some(line) = read_line("you> ") {
@@ -208,8 +218,17 @@ async fn plain_chat(
                                     "Use the `{}` skill for the rest of this session. Follow its rules exactly. Its text follows.\n\n{}",
                                     sk.name, body
                                 )));
-                            if let Err(e) =
-                                agent::turn(o, &model, &mut messages, root, yolo, &sink, None).await
+                            if let Err(e) = agent::turn(
+                                o,
+                                &model,
+                                &mut messages,
+                                root,
+                                yolo,
+                                &sink,
+                                None,
+                                None,
+                            )
+                            .await
                             {
                                 eprintln!("\nerror: {e}");
                             }
@@ -227,10 +246,16 @@ async fn plain_chat(
             continue;
         }
         messages.push(Message::user(&line));
-        if let Err(e) = agent::turn(o, &model, &mut messages, root, yolo, &sink, None).await {
-            eprintln!("\nerror: {e}");
+        let start = Instant::now();
+        match agent::turn(o, &model, &mut messages, root, yolo, &sink, None, None).await {
+            Ok(stats) => {
+                println!();
+                print_stats(&stats, start.elapsed().as_secs_f64());
+            }
+            Err(e) => {
+                eprintln!("\nerror: {e}");
+            }
         }
-        println!();
     }
     Ok(())
 }

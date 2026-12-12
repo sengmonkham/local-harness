@@ -2,7 +2,10 @@ use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Receiver for streamed model output. Plain mode prints, the TUI sends events.
@@ -14,18 +17,55 @@ pub trait Sink: Send + Sync {
     fn note(&self, text: &str) {
         let _ = text;
     }
+    /// A part of the model's thinking trace (thinking models only).
+    fn thinking(&self, _text: &str) {}
 }
 
-pub struct PlainSink;
+/// Lets the UI stop a running turn. Cheap to clone; the flag is shared.
+#[derive(Clone, Default)]
+pub struct Cancel {
+    flag: Arc<AtomicBool>,
+}
+
+impl Cancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn stop(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+    }
+    pub fn is_stopped(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+    /// Resolves when `stop` is called. Polls so a missed signal is harmless.
+    pub async fn stopped(&self) {
+        while !self.is_stopped() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct PlainSink {
+    showed_thinking: AtomicBool,
+}
 
 impl Sink for PlainSink {
     fn delta(&self, text: &str) {
         use std::io::Write;
+        if self.showed_thinking.swap(false, Ordering::SeqCst) {
+            println!();
+        }
         print!("{text}");
         let _ = std::io::stdout().flush();
     }
     fn note(&self, text: &str) {
         println!("\x1b[2m{text}\x1b[0m");
+    }
+    fn thinking(&self, text: &str) {
+        self.showed_thinking.store(true, Ordering::SeqCst);
+        print!("\x1b[2;3m{text}\x1b[0m");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
     }
 }
 
@@ -38,6 +78,9 @@ pub struct Message {
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tool_name: Option<String>,
+    /// Thinking trace from the model. Read only; never sent back.
+    #[serde(skip_serializing, default)]
+    pub thinking: Option<String>,
 }
 
 impl Message {
@@ -84,6 +127,20 @@ pub struct Turn {
     pub tokens: u64,
     pub eval_ns: u64,
     pub prompt_tokens: u64,
+    /// True when the user stopped the turn before the model finished.
+    pub stopped: bool,
+}
+
+impl Turn {
+    fn empty() -> Self {
+        Self {
+            message: Message::default(),
+            tokens: 0,
+            eval_ns: 0,
+            prompt_tokens: 0,
+            stopped: true,
+        }
+    }
 }
 
 /// Some models (e.g. qwen2.5-coder with the Ollama template) put the tool call
@@ -180,6 +237,8 @@ pub fn extract_tool_calls(text: &str) -> Vec<ToolCall> {
 pub struct Ollama {
     pub host: String,
     client: reqwest::Client,
+    /// Model name -> the model can give a separate thinking trace.
+    think_cache: Arc<Mutex<HashMap<String, bool>>>,
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -203,7 +262,39 @@ impl Ollama {
             .connect_timeout(std::time::Duration::from_secs(5))
             .build()
             .expect("http client");
-        Self { host, client }
+        Self {
+            host,
+            client,
+            think_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Ask `/api/show` if the model can think. Cached per model.
+    pub async fn supports_thinking(&self, model: &str) -> bool {
+        if let Some(v) = self.think_cache.lock().unwrap().get(model) {
+            return *v;
+        }
+        let can = match self
+            .client
+            .post(format!("{}/api/show", self.host))
+            .json(&json!({"model": model}))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+                Ok(v) => v["capabilities"]
+                    .as_array()
+                    .map(|a| a.iter().any(|c| c.as_str() == Some("thinking")))
+                    .unwrap_or(false),
+                Err(_) => false,
+            },
+            _ => false,
+        };
+        self.think_cache
+            .lock()
+            .unwrap()
+            .insert(model.to_string(), can);
+        can
     }
 
     pub fn http(&self) -> &reqwest::Client {
@@ -294,6 +385,7 @@ impl Ollama {
         tools: Option<Value>,
         stream: bool,
         sink: &dyn Sink,
+        cancel: Option<&Cancel>,
     ) -> Result<Turn> {
         let mut body = json!({
             "model": model,
@@ -308,13 +400,23 @@ impl Ollama {
         if let Some(t) = tools {
             body["tools"] = t;
         }
+        // Only ask for a separate thinking trace when the model can give one.
+        if self.supports_thinking(model).await {
+            body["think"] = json!(true);
+        }
 
-        let resp = self
+        let send = self
             .client
             .post(format!("{}/api/chat", self.host))
             .json(&body)
-            .send()
-            .await?;
+            .send();
+        let resp = match cancel {
+            Some(c) => tokio::select! {
+                r = send => r?,
+                _ = c.stopped() => return Ok(Turn::empty()),
+            },
+            None => send.await?,
+        };
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -323,7 +425,13 @@ impl Ollama {
         }
 
         if !stream {
-            let v: Value = resp.json().await?;
+            let v: Value = match cancel {
+                Some(c) => tokio::select! {
+                    r = resp.json() => r?,
+                    _ = c.stopped() => return Ok(Turn::empty()),
+                },
+                None => resp.json().await?,
+            };
             let mut m: Message = serde_json::from_value(v["message"].clone()).unwrap_or_default();
             m.role = "assistant".into();
             let has_calls = m
@@ -340,6 +448,11 @@ impl Ollama {
                     }
                 }
             }
+            if let Some(t) = &m.thinking {
+                if !t.is_empty() {
+                    sink.thinking(t);
+                }
+            }
             if let Some(c) = &m.content {
                 if !c.is_empty() {
                     sink.delta(c);
@@ -350,12 +463,15 @@ impl Ollama {
                 tokens: v["eval_count"].as_u64().unwrap_or(0),
                 eval_ns: v["eval_duration"].as_u64().unwrap_or(0),
                 prompt_tokens: v["prompt_eval_count"].as_u64().unwrap_or(0),
+                stopped: false,
             });
         }
 
         let start = Instant::now();
         let mut out = String::new();
+        let mut thought = String::new();
         let mut chars_seen = 0usize;
+        let mut think_chars = 0usize;
         let mut calls: Vec<ToolCall> = Vec::new();
         let mut print_mode: Option<bool> = None;
         let mut tokens = 0u64;
@@ -383,7 +499,20 @@ impl Ollama {
             }};
         }
 
-        while let Some(chunk) = bytes.next().await {
+        let stopped;
+        loop {
+            let next = match cancel {
+                Some(c) => tokio::select! {
+                    c = bytes.next() => c,
+                    _ = c.stopped() => None,
+                },
+                None => bytes.next().await,
+            };
+            let Some(chunk) = next else {
+                // None either from the end of the stream or from a stop.
+                stopped = cancel.map(|c| c.is_stopped()).unwrap_or(false);
+                break;
+            };
             let chunk = chunk?;
             buf.extend_from_slice(&chunk);
             while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
@@ -398,11 +527,25 @@ impl Ollama {
                 if let Some(err) = v["error"].as_str() {
                     return Err(anyhow!("ollama error: {err}"));
                 }
+                if let Some(t) = v["message"]["thinking"].as_str() {
+                    if !t.is_empty() {
+                        think_chars += t.chars().count();
+                        thought.push_str(t);
+                        sink.thinking(t);
+                        sink.progress(
+                            chars_seen + think_chars,
+                            start.elapsed().as_secs_f64(),
+                        );
+                    }
+                }
                 if let Some(c) = v["message"]["content"].as_str() {
                     if !c.is_empty() {
                         chars_seen += c.chars().count();
                         emit!(c);
-                        sink.progress(chars_seen, start.elapsed().as_secs_f64());
+                        sink.progress(
+                            chars_seen + think_chars,
+                            start.elapsed().as_secs_f64(),
+                        );
                     }
                 }
                 if let Some(tc) = v["message"]["tool_calls"].as_array() {
@@ -418,6 +561,28 @@ impl Ollama {
                     prompt_tokens = v["prompt_eval_count"].as_u64().unwrap_or(0);
                 }
             }
+        }
+
+        if stopped {
+            // Keep the text the user already saw, but never a half tool call.
+            let content = if print_mode == Some(true) && !out.is_empty() {
+                Some(out)
+            } else {
+                None
+            };
+            return Ok(Turn {
+                message: Message {
+                    role: "assistant".into(),
+                    content,
+                    tool_calls: None,
+                    tool_name: None,
+                    ..Default::default()
+                },
+                tokens,
+                eval_ns,
+                prompt_tokens,
+                stopped: true,
+            });
         }
 
         if calls.is_empty() && !out.trim().is_empty() {
@@ -437,10 +602,12 @@ impl Ollama {
                 content,
                 tool_calls: if calls.is_empty() { None } else { Some(calls) },
                 tool_name: None,
+                ..Default::default()
             },
             tokens,
             eval_ns,
             prompt_tokens,
+            stopped: false,
         })
     }
 }

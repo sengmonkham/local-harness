@@ -1,6 +1,6 @@
 use crate::agent::{self, Stats};
 use crate::art;
-use crate::ollama::{Message, Ollama, Sink};
+use crate::ollama::{Cancel, Message, Ollama, Sink};
 use crate::tools::ConfirmReq;
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
@@ -10,15 +10,15 @@ use crossterm::terminal::{
 };
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use std::io::Stdout;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, UnboundedSender};
 use unicode_width::UnicodeWidthChar;
 
@@ -30,6 +30,7 @@ const ERRC: Color = Color::Rgb(255, 110, 110);
 
 enum UiMsg {
     Delta(String),
+    Think(String),
     Progress {
         chars: usize,
         secs: f64,
@@ -57,6 +58,9 @@ impl Sink for TuiSink {
     fn note(&self, text: &str) {
         let _ = self.tx.send(UiMsg::Note(text.to_string()));
     }
+    fn thinking(&self, text: &str) {
+        let _ = self.tx.send(UiMsg::Think(text.to_string()));
+    }
 }
 
 struct App {
@@ -67,12 +71,20 @@ struct App {
     messages: Vec<Message>,
     lines: Vec<Line<'static>>,
     answer: String,
+    thinking: String,
     input: String,
     busy: bool,
     live_tps: Option<f64>,
     last_tps: Option<f64>,
     last_tokens: u64,
+    last_prompt_tokens: u64,
+    last_secs: Option<f64>,
+    turn_start: Option<Instant>,
     ask: Option<ConfirmReq>,
+    cancel: Option<Cancel>,
+    stopping: bool,
+    /// Index in `models` while the model picker is open.
+    picker: Option<usize>,
     scroll: u16,
     quit: bool,
 }
@@ -91,12 +103,19 @@ impl App {
             messages: Vec::new(),
             lines: Vec::new(),
             answer: String::new(),
+            thinking: String::new(),
             input: String::new(),
             busy: false,
             live_tps: None,
             last_tps: None,
             last_tokens: 0,
+            last_prompt_tokens: 0,
+            last_secs: None,
+            turn_start: None,
             ask: None,
+            cancel: None,
+            stopping: false,
+            picker: None,
             scroll: 0,
             quit: false,
         };
@@ -114,7 +133,7 @@ impl App {
             Style::default().fg(ART).add_modifier(Modifier::BOLD),
         )));
         self.lines.push(line(
-            "/help for commands  ·  Enter to send  ·  Ctrl+C to quit",
+            "/help for commands  ·  /model to pick a model  ·  Esc to stop  ·  Ctrl+C to quit",
             DIM,
         ));
         self.lines.push(Line::from(""));
@@ -158,9 +177,14 @@ impl App {
 
         self.messages.push(Message::user(send));
         self.answer.clear();
+        self.thinking.clear();
+        self.turn_start = Some(Instant::now());
         self.busy = true;
+        self.stopping = false;
         self.scroll = 0;
         self.live_tps = None;
+        let cancel = Cancel::new();
+        self.cancel = Some(cancel.clone());
 
         let model = self.model.clone();
         let mut messages = self.messages.clone();
@@ -190,6 +214,7 @@ impl App {
                 yolo,
                 sink.as_ref(),
                 Some(&ask_tx),
+                Some(&cancel),
             )
             .await;
             let msg = match result {
@@ -208,12 +233,12 @@ impl App {
         match head {
             "/exit" | "/quit" | "/q" => self.quit = true,
             "/help" => {
-                self.info("/model <n|name>  switch model");
+                self.info("/model  pick a model from a list (or /model <n|name>)");
                 self.info("/models  list local models");
                 self.info("/skills  list installed skills");
                 self.info("/skill <name>  load a skill for this session");
                 self.info("/clear  reset the chat");
-                self.info("/exit  quit");
+                self.info("/exit  quit  (or press Esc while the model runs to stop it)");
             }
             "/skills" => {
                 let list = crate::skills::discover(&self.root);
@@ -263,7 +288,16 @@ impl App {
             }
             "/model" => {
                 if rest.is_empty() {
-                    self.info(format!("model: {}", self.model));
+                    if self.models.is_empty() {
+                        self.info("no local models. Run `ollama pull qwen2.5-coder:7b`");
+                    } else {
+                        let cur = self
+                            .models
+                            .iter()
+                            .position(|m| *m == self.model)
+                            .unwrap_or(0);
+                        self.picker = Some(cur);
+                    }
                 } else if let Ok(n) = rest.parse::<usize>() {
                     match self.models.get(n.saturating_sub(1)) {
                         Some(m) => {
@@ -287,6 +321,10 @@ impl App {
                 self.answer.push_str(&s);
                 self.scroll = 0;
             }
+            UiMsg::Think(s) => {
+                self.thinking.push_str(&s);
+                self.scroll = 0;
+            }
             UiMsg::Progress { chars, secs } => {
                 if secs > 0.3 {
                     // Rough estimate: about 4 characters per token.
@@ -304,6 +342,17 @@ impl App {
             }
             UiMsg::Ask(req) => self.ask = Some(req),
             UiMsg::Done { stats, messages } => {
+                if !self.thinking.trim().is_empty() {
+                    self.lines.push(line("thinking", DIM));
+                    for l in std::mem::take(&mut self.thinking).lines() {
+                        self.lines.push(Line::from(Span::styled(
+                            l.to_string(),
+                            Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+                        )));
+                    }
+                    self.lines.push(Line::from(""));
+                }
+                self.thinking.clear();
                 if !self.answer.trim().is_empty() {
                     for l in std::mem::take(&mut self.answer).lines() {
                         self.lines.push(line(l.to_string(), Color::White));
@@ -312,17 +361,27 @@ impl App {
                 self.answer.clear();
                 self.messages = messages;
                 self.busy = false;
+                self.stopping = false;
+                self.cancel = None;
                 self.live_tps = None;
-                if let Some(tps) = stats.tokens_per_sec() {
-                    self.last_tps = Some(tps);
-                    self.last_tokens = stats.tokens;
-                }
+                self.last_tps = stats.tokens_per_sec();
+                self.last_tokens = stats.tokens;
+                self.last_prompt_tokens = stats.prompt_tokens;
+                self.last_secs = self
+                    .turn_start
+                    .take()
+                    .map(|t| t.elapsed().as_secs_f64());
                 self.lines.push(Line::from(""));
                 self.scroll = 0;
             }
             UiMsg::Failed(e) => {
                 self.answer.clear();
+                self.thinking.clear();
+                self.turn_start = None;
+                self.last_secs = None;
                 self.busy = false;
+                self.stopping = false;
+                self.cancel = None;
                 self.live_tps = None;
                 self.lines.push(line(format!("error: {e}"), ERRC));
                 self.scroll = 0;
@@ -331,15 +390,33 @@ impl App {
     }
 
     fn status(&self) -> (String, String) {
-        let left = if let Some(req) = &self.ask {
+        let left = if self.picker.is_some() {
+            "select a model  ·  ↑/↓ move  ·  Enter pick  ·  Esc cancel".to_string()
+        } else if let Some(req) = &self.ask {
             format!("{} [y/N]", req.prompt)
         } else if self.busy {
-            match self.live_tps {
-                Some(t) => format!("generating… ~{t:.1} tok/s"),
-                None => "generating…".to_string(),
+            let secs = self
+                .turn_start
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or(0.0);
+            if self.stopping {
+                format!("stopping…  {secs:.1}s")
+            } else {
+                match self.live_tps {
+                    Some(t) => format!("generating…  {secs:.1}s  ·  ~{t:.1} tok/s  ·  Esc to stop"),
+                    None => format!("generating…  {secs:.1}s  ·  Esc to stop"),
+                }
             }
-        } else if let Some(t) = self.last_tps {
-            format!("{t:.1} tok/s  ·  {} tokens", self.last_tokens)
+        } else if self.last_secs.is_some() || self.last_tps.is_some() {
+            let secs = self.last_secs.unwrap_or(0.0);
+            let tps = self
+                .last_tps
+                .map(|t| format!("{t:.1} tok/s"))
+                .unwrap_or_else(|| "–".to_string());
+            format!(
+                "{secs:.1}s  ·  {} gen + {} prompt tokens  ·  {tps}",
+                self.last_tokens, self.last_prompt_tokens
+            )
         } else {
             "no tokens yet".to_string()
         };
@@ -356,6 +433,15 @@ impl App {
 
         // Chat log.
         let mut src = self.lines.clone();
+        if !self.thinking.is_empty() {
+            src.push(line("thinking", DIM));
+            for l in self.thinking.split('\n') {
+                src.push(Line::from(Span::styled(
+                    l.to_string(),
+                    Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+                )));
+            }
+        }
         if !self.answer.is_empty() {
             let mut first = true;
             for l in self.answer.split('\n') {
@@ -425,6 +511,48 @@ impl App {
         let cx = inner.x + 2 + shown.0 as u16;
         let cy = inner.y;
         f.set_cursor_position((cx.min(inner.x + inner.width.saturating_sub(1)), cy));
+
+        // Model picker, drawn over the middle of the screen.
+        if let Some(sel) = self.picker {
+            let area = f.area();
+            let h = (self.models.len() as u16 + 2)
+                .min(area.height.saturating_sub(2))
+                .max(3);
+            let w = area.width.saturating_sub(4).min(64).max(20);
+            let rect = Rect {
+                x: area.x + (area.width.saturating_sub(w)) / 2,
+                y: area.y + (area.height.saturating_sub(h)) / 2,
+                width: w,
+                height: h,
+            };
+            f.render_widget(Clear, rect);
+            let rows = h.saturating_sub(2) as usize;
+            let start = if self.models.len() > rows && rows > 0 {
+                sel.saturating_sub(rows - 1)
+            } else {
+                0
+            };
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            for (i, m) in self.models.iter().enumerate().skip(start).take(rows) {
+                let chosen = i == sel;
+                let mark = if chosen { "›" } else { " " };
+                let star = if *m == self.model { "*" } else { " " };
+                let style = if chosen {
+                    Style::default().fg(YOU).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("{mark}{star} {:>2}. {m}", i + 1),
+                    style,
+                )));
+            }
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(YOU))
+                .title(Span::styled(" select model ", Style::default().fg(DIM)));
+            f.render_widget(Paragraph::new(lines).block(block), rect);
+        }
     }
 }
 
@@ -531,6 +659,33 @@ fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
 fn handle_key(app: &mut App, key: KeyEvent, ui_tx: &UnboundedSender<UiMsg>, o: &Ollama) {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         app.quit = true;
+        return;
+    }
+    if let Some(sel) = app.picker {
+        let n = app.models.len();
+        match key.code {
+            KeyCode::Up => {
+                app.picker = Some(if sel == 0 { n.saturating_sub(1) } else { sel - 1 })
+            }
+            KeyCode::Down => app.picker = Some(if n == 0 { 0 } else { (sel + 1) % n }),
+            KeyCode::Enter => {
+                if let Some(m) = app.models.get(sel).cloned() {
+                    app.model = m;
+                    let now = app.model.clone();
+                    app.info(format!("model: {now}"));
+                }
+                app.picker = None;
+            }
+            KeyCode::Esc => app.picker = None,
+            _ => {}
+        }
+        return;
+    }
+    if key.code == KeyCode::Esc && app.busy {
+        if let Some(c) = &app.cancel {
+            c.stop();
+            app.stopping = true;
+        }
         return;
     }
     // Answer a pending y/N question.
