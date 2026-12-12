@@ -7,21 +7,6 @@
 
 ---
 
-## 📋 Table of Contents
-
-1. [What you get](#what-you-get)  
-2. [Install](#install)  
-3. [Use](#use)  
-4. [TUI & Keys](#tui--keys)  
-5. [Skills (plugins)](#skills-plugins)  
-6. [How it works](#how-it-works)  
-7. [Settings](#settings)  
-8. [Benchmarks](#benchmarks)  
-9. [Contributing](#contributing)  
-10. [License](#license)
-
----
-
 ## What you get <a name="what-you-get"></a>
 
 | Feature | Description |
