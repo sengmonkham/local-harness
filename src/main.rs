@@ -1,17 +1,20 @@
 mod agent;
 mod art;
+mod browser;
+mod log;
 mod ollama;
+mod state;
 mod skills;
 mod tools;
 mod tui;
 mod web;
 
 use anyhow::{anyhow, Result};
-use ollama::{Message, Ollama, PlainSink};
+use ollama::{Ollama, PlainSink};
 use std::io::{BufRead, IsTerminal, Write};
 use std::time::Instant;
 
-fn system_prompt(root: &std::path::Path) -> String {
+pub fn system_prompt(root: &std::path::Path) -> String {
     let mut prompt = format!(
         "You are LocalHarness, a fast coding agent that runs fully on the user's machine.\n\
 Working directory: {}\n\
@@ -22,9 +25,14 @@ Rules:\n\
 - Use search_files to find code, then read only the lines you need.\n\
 - Use web_search or web_fetch when you need current information, and tell the user the source URL.\n\
 - Keep answers short. Show code you changed. Do not invent file contents.\n\
-- If a tool fails, fix the cause. Do not repeat the same failing call.",
+- If a tool fails, fix the cause. Do not repeat the same failing call.\n\
+- You have no chat history. The work log is your only memory. Keep it current with update_log.\n\
+- For a web page that needs a click or a form, use browser_open, then browser_snapshot. \
+Use the control ids from the snapshot for browser_click and browser_type, and read the \
+page again after each step. Use browser_eval to scrape data.",
         root.display()
     );
+    prompt.push_str(&log::section(root));
     prompt.push_str(&skills::system_section(root));
     prompt
 }
@@ -55,7 +63,18 @@ TUI KEYS:
 
 ENV:
   OLLAMA_HOST      default http://127.0.0.1:11434
-  LH_NUM_CTX       context size, default 8192"
+  LH_NUM_CTX       context size; by default lh sends none and uses the model value
+  LH_LOG_TOKENS    max log size in tokens, default 10000
+
+MEMORY:
+  lh keeps no context window. It sends only the system prompt, the work log
+  (.lh/log.md) and your new request. The model updates the log with update_log.
+  The last model you used is saved in ~/.localharness/model and used again.
+
+BROWSER:
+  lh runs Chrome with its own profile in ~/.localharness/chrome and controls it:
+  browser_open, browser_snapshot, browser_click, browser_type, browser_eval.
+  Set LH_CHROME to the Chrome program path if lh cannot find it."
     );
 }
 
@@ -128,10 +147,9 @@ async fn one_shot(
     root: &std::path::Path,
     yolo: bool,
 ) -> Result<()> {
-    let mut messages = vec![Message::system(system_prompt(root)), Message::user(prompt)];
     let sink = PlainSink::default();
     let start = Instant::now();
-    let stats = agent::turn(o, model, &mut messages, root, yolo, &sink, None, None).await?;
+    let stats = agent::turn(o, model, prompt, root, yolo, &sink, None, None).await?;
     println!();
     print_stats(&stats, start.elapsed().as_secs_f64());
     Ok(())
@@ -166,7 +184,6 @@ async fn plain_chat(
     yolo: bool,
 ) -> Result<()> {
     let mut model = model;
-    let mut messages = vec![Message::system(system_prompt(root))];
     let sink = PlainSink::default();
     println!("localharness  model: {model}  dir: {}", root.display());
     println!("Type /help for commands, /exit to quit.\n");
@@ -182,9 +199,18 @@ async fn plain_chat(
             match cmd {
                 "/exit" | "/quit" | "/q" => break,
                 "/models" => show_models(&models, &model),
-                "/clear" => {
-                    messages = vec![Message::system(system_prompt(root))];
-                    println!("(chat cleared)");
+                "/clear" => match log::clear(root) {
+                    Ok(()) => println!("(log cleared)"),
+                    Err(e) => println!("error: {e}"),
+                },
+                "/log" => {
+                    let text = log::load(root);
+                    if text.trim().is_empty() {
+                        println!("(the log is empty)");
+                    } else {
+                        println!("{}  [about {} tokens]", log::log_path(root).display(), log::estimate_tokens(&text));
+                        println!("{}", text.trim());
+                    }
                 }
                 "/model" => {
                     if rest.is_empty() {
@@ -193,12 +219,14 @@ async fn plain_chat(
                         match models.get(n.saturating_sub(1)) {
                             Some(m) => {
                                 model = m.clone();
+                                state::save_model(&model);
                                 println!("model: {model}");
                             }
                             None => println!("no model at index {n}"),
                         }
                     } else {
                         model = rest.to_string();
+                        state::save_model(&model);
                         println!("model: {model}");
                     }
                 }
@@ -214,14 +242,14 @@ async fn plain_chat(
                 "/skill" => match skills::find(root, rest) {
                     Some(sk) => match sk.body() {
                         Ok(body) => {
-                            messages.push(Message::user(format!(
-                                    "Use the `{}` skill for the rest of this session. Follow its rules exactly. Its text follows.\n\n{}",
+                            let prompt = format!(
+                                    "Use the `{}` skill for the rest of this session. Follow its rules exactly. Put a TODO line about it in the log so you remember it next turn. Its text follows.\n\n{}",
                                     sk.name, body
-                                )));
+                                );
                             if let Err(e) = agent::turn(
                                 o,
                                 &model,
-                                &mut messages,
+                                &prompt,
                                 root,
                                 yolo,
                                 &sink,
@@ -239,15 +267,14 @@ async fn plain_chat(
                     None => println!("no skill named {rest}. Try /skills"),
                 },
                 "/help" => {
-                    println!("/model <n|name>  /models  /skills  /skill <name>  /clear  /exit")
+                    println!("/model <n|name>  /models  /skills  /skill <name>  /log  /clear  /exit")
                 }
                 other => println!("unknown command {other}"),
             }
             continue;
         }
-        messages.push(Message::user(&line));
         let start = Instant::now();
-        match agent::turn(o, &model, &mut messages, root, yolo, &sink, None, None).await {
+        match agent::turn(o, &model, &line, root, yolo, &sink, None, None).await {
             Ok(stats) => {
                 println!();
                 print_stats(&stats, start.elapsed().as_secs_f64());
@@ -342,7 +369,9 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let model = match args.model.clone().or_else(|| pick_default(&models)) {
+    // Start with the model from the last run, if it still exists.
+    let last = state::last_model().filter(|m| models.iter().any(|x| x == m));
+    let model = match args.model.clone().or(last).or_else(|| pick_default(&models)) {
         Some(m) => m,
         None => {
             return Err(anyhow!(
@@ -350,6 +379,7 @@ async fn main() -> Result<()> {
             ))
         }
     };
+    state::save_model(&model);
 
     o.ensure_running().await?;
     let root = args.root.clone();

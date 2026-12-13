@@ -2,3 +2,6 @@
 node_modules
 # Ignore build files
 build
+# Ignore the harness work log
+target
+.lh

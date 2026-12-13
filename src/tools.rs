@@ -11,6 +11,20 @@ pub fn definitions() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "update_log",
+                "description": "REQUIRED at the end of every request. Replace the whole work log, your only memory. Write what the user told us (TODO:) and what is already done (DONE:) in short point form. Delete lines that are done and no longer needed.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "string", "description": "The full new log text: TODO: and DONE: lines only"}
+                    },
+                    "required": ["content"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "list_dir",
                 "description": "List files and folders in a directory (relative to the project root).",
                 "parameters": {
@@ -109,6 +123,80 @@ pub fn definitions() -> Value {
                     },
                     "required": ["name"]
                 }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_open",
+                "description": "Open a web page in Chrome and return its text and its controls. Use this before any other browser tool.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "Page address"}
+                    },
+                    "required": ["url"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_snapshot",
+                "description": "Read the current page: text plus the visible links and form fields, each with an id.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_click",
+                "description": "Click a link, button or checkbox. target is the control id from the snapshot, or a CSS selector.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string", "description": "Control id from the snapshot, or a CSS selector"}
+                    },
+                    "required": ["target"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_type",
+                "description": "Type text into a form field. target is the control id from the snapshot, or a CSS selector. Set submit to true to send the form.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string", "description": "Control id from the snapshot, or a CSS selector"},
+                        "text": {"type": "string"},
+                        "submit": {"type": "boolean", "description": "Send the form after typing, default false"}
+                    },
+                    "required": ["target", "text"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_eval",
+                "description": "Run JavaScript in the current page and return the JSON result. Use it to scrape lists, tables and links.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "expression": {"type": "string", "description": "JavaScript expression"}
+                    },
+                    "required": ["expression"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "browser_close",
+                "description": "Close the page tab the harness controls.",
+                "parameters": {"type": "object", "properties": {}}
             }
         },
         {
@@ -413,6 +501,13 @@ async fn inner(ctx: &Ctx<'_>, name: &str, a: Value) -> Result<String> {
             }
             Ok(web::truncate(&text, 8000))
         }
+        "update_log" => {
+            let content = s(&a, "content");
+            let tokens = crate::log::save(&ctx.root, &content)?;
+            Ok(format!(
+                "Log saved (about {tokens} tokens). This log is your memory for the next request."
+            ))
+        }
         "use_skill" => {
             let name = s(&a, "name");
             match crate::skills::find(&ctx.root, &name) {
@@ -439,6 +534,19 @@ async fn inner(ctx: &Ctx<'_>, name: &str, a: Value) -> Result<String> {
                 }
             }
         }
+        "browser_open" => crate::browser::open(&s(&a, "url")).await,
+        "browser_snapshot" => crate::browser::snapshot().await,
+        "browser_click" => crate::browser::click(&s(&a, "target")).await,
+        "browser_type" => {
+            crate::browser::type_text(
+                &s(&a, "target"),
+                &s(&a, "text"),
+                a["submit"].as_bool().unwrap_or(false),
+            )
+            .await
+        }
+        "browser_eval" => crate::browser::eval(&s(&a, "expression")).await,
+        "browser_close" => crate::browser::close().await,
         "web_search" => web::search(ctx.client, &s(&a, "query")).await,
         "web_fetch" => web::fetch(ctx.client, &s(&a, "url"), 14000).await,
         other => Ok(format!("ERROR: unknown tool {other}")),

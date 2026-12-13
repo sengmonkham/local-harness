@@ -1,6 +1,6 @@
 use crate::agent::{self, Stats};
 use crate::art;
-use crate::ollama::{Cancel, Message, Ollama, Sink};
+use crate::ollama::{Cancel, Ollama, Sink};
 use crate::tools::ConfirmReq;
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
@@ -39,7 +39,6 @@ enum UiMsg {
     Ask(ConfirmReq),
     Done {
         stats: Stats,
-        messages: Vec<Message>,
     },
     Failed(String),
 }
@@ -68,7 +67,6 @@ struct App {
     models: Vec<String>,
     root: PathBuf,
     yolo: bool,
-    messages: Vec<Message>,
     lines: Vec<Line<'static>>,
     answer: String,
     thinking: String,
@@ -100,7 +98,6 @@ impl App {
             models,
             root,
             yolo,
-            messages: Vec::new(),
             lines: Vec::new(),
             answer: String::new(),
             thinking: String::new(),
@@ -175,7 +172,6 @@ impl App {
             Style::default().fg(MODEL).add_modifier(Modifier::BOLD),
         )));
 
-        self.messages.push(Message::user(send));
         self.answer.clear();
         self.thinking.clear();
         self.turn_start = Some(Instant::now());
@@ -187,7 +183,7 @@ impl App {
         self.cancel = Some(cancel.clone());
 
         let model = self.model.clone();
-        let mut messages = self.messages.clone();
+        let prompt = send.to_string();
         let root = self.root.clone();
         let yolo = self.yolo;
         let o = o.clone();
@@ -209,7 +205,7 @@ impl App {
             let result = agent::turn(
                 &o,
                 &model,
-                &mut messages,
+                &prompt,
                 &root,
                 yolo,
                 sink.as_ref(),
@@ -218,7 +214,7 @@ impl App {
             )
             .await;
             let msg = match result {
-                Ok(stats) => UiMsg::Done { stats, messages },
+                Ok(stats) => UiMsg::Done { stats },
                 Err(e) => UiMsg::Failed(e.to_string()),
             };
             let _ = tx.send(msg);
@@ -237,7 +233,8 @@ impl App {
                 self.info("/models  list local models");
                 self.info("/skills  list installed skills");
                 self.info("/skill <name>  load a skill for this session");
-                self.info("/clear  reset the chat");
+                self.info("/log  show the work log (the only memory the model has)");
+                self.info("/clear  clear the log and the screen");
                 self.info("/exit  quit  (or press Esc while the model runs to stop it)");
             }
             "/skills" => {
@@ -262,7 +259,7 @@ impl App {
                             Ok(body) => {
                                 let shown = format!("/{} (skill loaded)", sk.name);
                                 let send = format!(
-                                    "Use the `{}` skill for the rest of this session. Follow its rules exactly. Its text follows.\n\n{}",
+                                    "Use the `{}` skill for the rest of this session. Follow its rules exactly. Put a TODO line about it in the log so you remember it next turn. Its text follows.\n\n{}",
                                     sk.name, body
                                 );
                                 self.start_turn(&shown, &send, ui_tx, o);
@@ -280,8 +277,25 @@ impl App {
                     self.info(format!("{mark} {:>2}. {m}", i + 1));
                 }
             }
+            "/log" => match crate::log::load(&self.root) {
+                text if text.trim().is_empty() => self.info("(the log is empty)"),
+                text => {
+                    self.info(format!(
+                        "{}  [about {} tokens]",
+                        crate::log::log_path(&self.root).display(),
+                        crate::log::estimate_tokens(&text)
+                    ));
+                    for l in text.trim().lines() {
+                        self.lines.push(line(l.to_string(), Color::White));
+                    }
+                    self.scroll = 0;
+                }
+            },
             "/clear" => {
-                self.messages.clear();
+                match crate::log::clear(&self.root) {
+                    Ok(()) => self.info("(log cleared)"),
+                    Err(e) => self.info(format!("error: {e}")),
+                }
                 self.answer.clear();
                 self.lines.clear();
                 self.banner();
@@ -302,12 +316,14 @@ impl App {
                     match self.models.get(n.saturating_sub(1)) {
                         Some(m) => {
                             self.model = m.clone();
+                            crate::state::save_model(&self.model);
                             self.info(format!("model: {}", self.model));
                         }
                         None => self.info(format!("no model at index {n}")),
                     }
                 } else {
                     self.model = rest.to_string();
+                    crate::state::save_model(&self.model);
                     self.info(format!("model: {}", self.model));
                 }
             }
@@ -341,7 +357,7 @@ impl App {
                 self.scroll = 0;
             }
             UiMsg::Ask(req) => self.ask = Some(req),
-            UiMsg::Done { stats, messages } => {
+            UiMsg::Done { stats } => {
                 if !self.thinking.trim().is_empty() {
                     self.lines.push(line("thinking", DIM));
                     for l in std::mem::take(&mut self.thinking).lines() {
@@ -359,7 +375,6 @@ impl App {
                     }
                 }
                 self.answer.clear();
-                self.messages = messages;
                 self.busy = false;
                 self.stopping = false;
                 self.cancel = None;
@@ -671,6 +686,7 @@ fn handle_key(app: &mut App, key: KeyEvent, ui_tx: &UnboundedSender<UiMsg>, o: &
             KeyCode::Enter => {
                 if let Some(m) = app.models.get(sel).cloned() {
                     app.model = m;
+                    crate::state::save_model(&app.model);
                     let now = app.model.clone();
                     app.info(format!("model: {now}"));
                 }

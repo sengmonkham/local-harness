@@ -393,10 +393,17 @@ impl Ollama {
             "stream": stream,
             "options": {
                 "temperature": 0.2,
-                "num_ctx": std::env::var("LH_NUM_CTX").ok()
-                    .and_then(|v| v.parse::<u64>().ok()).unwrap_or(8192),
             }
         });
+        // No context window by default. Ollama then uses the model setting, so
+        // the harness does not ask for a large KV cache and keeps RAM free.
+        if let Some(n) = std::env::var("LH_NUM_CTX")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+        {
+            body["options"]["num_ctx"] = json!(n);
+        }
         if let Some(t) = tools {
             body["tools"] = t;
         }

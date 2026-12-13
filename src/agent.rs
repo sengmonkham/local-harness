@@ -29,10 +29,14 @@ impl Stats {
 }
 
 /// Run one user turn: stream the model, run the tools it asks for, repeat.
+///
+/// The harness keeps no chat history. Each round sends only the system prompt
+/// (which holds the work log), the new user request and the tool results of
+/// this turn. Everything else is dropped when the turn ends.
 pub async fn turn(
     o: &Ollama,
     model: &str,
-    messages: &mut Vec<Message>,
+    prompt: &str,
     root: &std::path::Path,
     yolo: bool,
     sink: &dyn Sink,
@@ -40,14 +44,36 @@ pub async fn turn(
     cancel: Option<&Cancel>,
 ) -> Result<Stats> {
     let mut total = Stats::default();
+    // This turn only. Dropped at the end, so no context window is kept.
+    let mut trail: Vec<Message> = Vec::new();
+    // True once the model wrote the log itself this turn.
+    let mut log_written = false;
+    // End the turn. If the model did not write the log, save the request so the
+    // next turn still knows what the user asked for.
+    macro_rules! done {
+        () => {{
+            if !log_written {
+                match crate::log::remember(root, prompt) {
+                    Ok(_) => sink.note("[log] saved the request (the model gave no log update)"),
+                    Err(e) => sink.note(&format!("[log] could not save: {e}")),
+                }
+            }
+            return Ok(total);
+        }};
+    }
     for round in 0..MAX_TOOL_ROUNDS {
         if cancel.map(|c| c.is_stopped()).unwrap_or(false) {
             sink.note("(stopped by user)");
-            return Ok(total);
+            done!();
         }
+        // Rebuild the prompt each round: a tool may have changed the log.
+        let mut messages = Vec::with_capacity(trail.len() + 2);
+        messages.push(Message::system(crate::system_prompt(root)));
+        messages.push(Message::user(prompt));
+        messages.extend(trail.iter().cloned());
         let stream = round == 0;
         let t = o
-            .chat(model, messages, Some(tools::definitions()), stream, sink, cancel)
+            .chat(model, &messages, Some(tools::definitions()), stream, sink, cancel)
             .await?;
         total = total.merged(Stats {
             tokens: t.tokens,
@@ -56,17 +82,8 @@ pub async fn turn(
         });
 
         if t.stopped {
-            if let Some(content) = t.message.content.clone() {
-                if !content.trim().is_empty() {
-                    messages.push(Message {
-                        role: "assistant".into(),
-                        content: Some(content),
-                        ..Default::default()
-                    });
-                }
-            }
             sink.note("(stopped by user)");
-            return Ok(total);
+            done!();
         }
 
         let calls = t.message.tool_calls.clone().unwrap_or_default();
@@ -79,20 +96,15 @@ pub async fn turn(
             {
                 sink.note("(no answer from the model)");
             }
-            messages.push(Message {
-                role: "assistant".into(),
-                content: t.message.content.clone(),
-                ..Default::default()
-            });
-            return Ok(total);
+            done!();
         }
 
-        messages.push(t.message);
+        trail.push(t.message);
         for (i, call) in calls.iter().enumerate() {
             if cancel.map(|c| c.is_stopped()).unwrap_or(false) {
                 // Answer the pending calls so the chat stays valid for the next turn.
                 for extra in &calls[i..] {
-                    messages.push(Message {
+                    trail.push(Message {
                         role: "tool".into(),
                         content: Some("User stopped the turn.".into()),
                         tool_name: Some(extra.function.name.clone()),
@@ -101,7 +113,7 @@ pub async fn turn(
                     });
                 }
                 sink.note("(stopped by user)");
-                return Ok(total);
+                done!();
             }
             let name = call.function.name.clone();
             let args = call.function.args();
@@ -118,10 +130,13 @@ pub async fn turn(
                 ask,
             };
             let result = tools::run(&ctx, &name, args).await;
+            if name == "update_log" && !result.starts_with("ERROR") {
+                log_written = true;
+            }
             let first = result.lines().take(2).collect::<Vec<_>>().join(" / ");
             sink.note(&format!("[tool] -> {}", crate::web::truncate(&first, 140)));
 
-            messages.push(Message {
+            trail.push(Message {
                 role: "tool".into(),
                 content: Some(result),
                 tool_name: Some(name),
