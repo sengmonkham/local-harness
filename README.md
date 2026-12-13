@@ -1,6 +1,4 @@
-# localharness (lh)
-
-## Why I made this
+# localharness 
 
 Most agent harnesses do not work well with local models. They keep the full chat
 history and send it again on every turn. A large context needs a lot of RAM.
